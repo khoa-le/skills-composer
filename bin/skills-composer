@@ -1,0 +1,435 @@
+#!/usr/bin/env php
+<?php
+
+require_once __DIR__ . '/../vendor/autoload.php';
+
+use KhoaLe\SkillsComposer\Services\SkillsComposerService;
+use Symfony\Component\Console\Application;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
+use Symfony\Component\Console\Input\InputArgument;
+use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\Console\Output\ConsoleOutput;
+use Symfony\Component\Console\Question\ConfirmationQuestion;
+use Symfony\Component\Console\Question\ChoiceQuestion;
+use Symfony\Component\Filesystem\Filesystem;
+
+// --- Configuration ---
+const SKILLS_DIR = 'skills';
+const VENDOR_DIR = 'vendor';
+const SKILL_PREFIX = 'composer';
+
+$projectRoot = null;
+
+function findComposerJsonCLI(string $startDir): ?string
+{
+    $fs = new Filesystem();
+    $currentDir = $startDir;
+    while (strlen($currentDir) > 1 && $currentDir !== '/') {
+        if ($fs->exists($currentDir . '/composer.json')) {
+            return $currentDir;
+        }
+        $parentDir = dirname($currentDir);
+        if ($parentDir === $currentDir) break;
+        $currentDir = $parentDir;
+    }
+    return null;
+}
+
+// Determine project root for CLI
+$projectRoot = findComposerJsonCLI(getcwd());
+
+if (!$projectRoot) {
+    (new ConsoleOutput())->writeln('<error>Error: Could not find composer.json. Make sure you\'re in a Composer project.</error>');
+    exit(1);
+}
+
+$skillsComposerService = new SkillsComposerService(SKILLS_DIR, VENDOR_DIR, SKILL_PREFIX, $projectRoot);
+
+$application = new Application('skills-composer', '1.0.0');
+
+// --- Commands ---
+
+// Install Command
+$application->add(new class('install', $skillsComposerService, $projectRoot) extends Command {
+    private $service;
+    private $projectRoot;
+
+    public function __construct(string $name, $service, $projectRoot) {
+        $this->service = $service;
+        $this->projectRoot = $projectRoot;
+        parent::__construct($name);
+    }
+
+    protected static $defaultName = 'install';
+    protected static $defaultDescription = 'Discover and symlink skills from vendor packages';
+
+    protected function configure(): void
+    {
+        $this->setDescription(static::$defaultDescription);
+        $this->addOption('dry-run', 'd', InputOption::VALUE_NONE, 'Show what would be done without making changes');
+        $this->addOption('force', 'f', InputOption::VALUE_NONE, 'Overwrite existing symlinks');
+        $this->addOption('agents', 'a', InputOption::VALUE_NONE, 'Also install to agent directories (.claude, .codex, etc.)');
+        $this->addOption('auto-create', null, InputOption::VALUE_NONE, 'Auto-create missing agent directories without prompting');
+        $this->setAliases(['i']);
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        $dryRun = (bool) $input->getOption('dry-run');
+        $force = (bool) $input->getOption('force');
+        $installToAgents = (bool) $input->getOption('agents');
+        $autoCreate = (bool) $input->getOption('auto-create');
+        $helper = $this->getHelper('question');
+
+        $output->writeln(sprintf('<info>Working in: %s</info>\n', $this->projectRoot));
+        $output->writeln('<comment>Discovering skills in vendor packages...</comment>');
+
+        $skills = $this->service->discoverSkills($this->projectRoot);
+
+        if (empty($skills)) {
+            $output->writeln('<comment>No skills found in vendor packages.</comment>');
+            return Command::SUCCESS;
+        }
+
+        $output->writeln(sprintf('<info>Found %d skill(s) to install:</info>\n', count($skills)));
+        foreach ($skills as $skill) {
+            $output->writeln(sprintf('  • <fg=cyan>%s/%s: %s</>', $skill['vendor'], $skill['package'], $skill['name']));
+        }
+        $output->writeln('');
+
+        // Install to main skills directory
+        $result = $this->service->createSymlinks($skills, $dryRun, $force, $this->projectRoot);
+
+        $output->writeln('');
+        $output->writeln('<info>Main skills directory:</info>');
+        $output->writeln(sprintf('  ✓ Created: %d', $result['created']));
+        if ($result['skipped'] > 0) {
+            $output->writeln(sprintf('  <comment>Skipped: %d</comment>', $result['skipped']));
+        }
+        if ($result['errors'] > 0) {
+            $output->writeln(sprintf('  <error>Errors: %d</error>', $result['errors']));
+        }
+
+        // Agent directory installation
+        if ($installToAgents || $dryRun) {
+            $output->writeln('');
+            $output->writeln('<info>Checking agent directories...</info>');
+
+            $detectedAgents = $this->service->detectAgentDirectories($this->projectRoot);
+            $agentOptions = $this->service->getAgentOptions();
+
+            // Also check for non-existent agent directories
+            $allAgents = [];
+            foreach ($agentOptions as $dir => $info) {
+                $exists = isset($detectedAgents[$dir]);
+                $allAgents[$dir] = [
+                    'name' => $info['name'],
+                    'exists' => $exists,
+                    'path' => $this->projectRoot . '/' . $dir,
+                ];
+            }
+
+            $agentsToInstall = [];
+
+            foreach ($allAgents as $dir => $info) {
+                if ($info['exists']) {
+                    // Directory exists - confirm installation
+                    if (!$dryRun) {
+                        $question = new ConfirmationQuestion(
+                            sprintf('  Install to <fg=cyan>%s</> (%s)? [y/N] ', $dir, $info['name']),
+                            false
+                        );
+                        if ($helper->ask($input, $output, $question)) {
+                            $agentsToInstall[$dir] = $info;
+                        }
+                    } else {
+                        $output->writeln(sprintf('  <comment>[DRY-RUN] Would install to %s (%s)</comment>', $dir, $info['name']));
+                        $agentsToInstall[$dir] = $info;
+                    }
+                } else {
+                    // Directory doesn't exist - offer to create
+                    if (!$dryRun) {
+                        if ($autoCreate) {
+                            $this->service->createAgentDirectory($dir, $this->projectRoot);
+                            $agentsToInstall[$dir] = $info;
+                            $output->writeln(sprintf('  <info>Created directory: %s</info>', $dir));
+                        } else {
+                            $question = new ConfirmationQuestion(
+                                sprintf('  Create and install to <fg=cyan>%s</> (%s)? [y/N] ', $dir, $info['name']),
+                                false
+                            );
+                            if ($helper->ask($input, $output, $question)) {
+                                if ($this->service->createAgentDirectory($dir, $this->projectRoot)) {
+                                    $agentsToInstall[$dir] = $info;
+                                    $output->writeln(sprintf('  <info>Created directory: %s</info>', $dir));
+                                } else {
+                                    $output->writeln(sprintf('  <error>Failed to create: %s</error>', $dir));
+                                }
+                            }
+                        }
+                    } else {
+                        $output->writeln(sprintf('  <comment>[DRY-RUN] Would create and install to %s (%s)</comment>', $dir, $info['name']));
+                        $agentsToInstall[$dir] = $info;
+                    }
+                }
+            }
+
+            // Install to selected agent directories
+            if (!empty($agentsToInstall)) {
+                $output->writeln('');
+                $output->writeln('<info>Installing to agent directories...</info>');
+
+                $agentResults = $this->service->installToAgentDirectories($skills, $agentsToInstall, $dryRun, $force, $this->projectRoot);
+
+                foreach ($agentResults as $dir => $result) {
+                    $output->writeln(sprintf('  <fg=cyan>%s:</>', $dir));
+                    $output->writeln(sprintf('    ✓ Created: %d', $result['created']));
+                    if ($result['skipped'] > 0) {
+                        $output->writeln(sprintf('    <comment>Skipped: %d</comment>', $result['skipped']));
+                    }
+                    if ($result['errors'] > 0) {
+                        $output->writeln(sprintf('    <error>Errors: %d</error>', $result['errors']));
+                    }
+                }
+            }
+        }
+
+        $output->writeln('');
+        $output->writeln('<info>Done!</info>');
+
+        return Command::SUCCESS;
+    }
+});
+
+// Discover Command
+$application->add(new class('discover', $skillsComposerService, $projectRoot) extends Command {
+    private $service;
+    private $projectRoot;
+
+    public function __construct(string $name, $service, $projectRoot) {
+        $this->service = $service;
+        $this->projectRoot = $projectRoot;
+        parent::__construct($name);
+    }
+
+    protected static $defaultName = 'discover';
+    protected static $defaultDescription = 'Show what skills would be installed (without symlinking)';
+
+    protected function configure(): void
+    {
+        $this->setDescription(static::$defaultDescription);
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        $output->writeln(sprintf('<info>Working in: %s</info>\n', $this->projectRoot));
+        $output->writeln('<comment>Discovering skills in vendor packages...</comment>');
+
+        $skills = $this->service->discoverSkills($this->projectRoot);
+
+        if (empty($skills)) {
+            $output->writeln('<comment>No skills found in vendor packages.</comment>');
+        } else {
+            $output->writeln(sprintf('<info>Found %d skill(s):</info>\n', count($skills)));
+            foreach ($skills as $skill) {
+                $output->writeln(sprintf('  📦 <fg=cyan>%s/%s/%s</>', $skill['vendor'], $skill['package'], $skill['name']));
+                $output->writeln(sprintf('     Path: %s', $skill['sourcePath']));
+            }
+        }
+
+        // Show detected agent directories
+        $agents = $this->service->detectAgentDirectories($this->projectRoot);
+        if (!empty($agents)) {
+            $output->writeln('');
+            $output->writeln(sprintf('<info>Detected agent directories: %d</info>', count($agents)));
+            foreach ($agents as $dir => $info) {
+                $output->writeln(sprintf('  ✅ <fg=green>%s</> (%s)', $dir, $info['name']));
+            }
+        }
+
+        return Command::SUCCESS;
+    }
+});
+
+// List Command
+$application->add(new class('list', $skillsComposerService, $projectRoot) extends Command {
+    private $service;
+    private $projectRoot;
+
+    public function __construct(string $name, $service, $projectRoot) {
+        $this->service = $service;
+        $this->projectRoot = $projectRoot;
+        parent::__construct($name);
+    }
+
+    protected static $defaultName = 'list';
+    protected static $defaultDescription = 'List all symlinked composer skills';
+
+    protected function configure(): void
+    {
+        $this->setDescription(static::$defaultDescription);
+        $this->setAliases(['ls']);
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        $output->writeln(sprintf('<info>Working in: %s</info>\n', $this->projectRoot));
+
+        // List main skills
+        $skills = $this->service->listSkills($this->projectRoot);
+
+        if (empty($skills)) {
+            $output->writeln('<comment>No composer skills found in main directory.</comment>');
+        } else {
+            $output->writeln(sprintf('<info>Found %d composer skill(s) in main directory:</info>\n', count($skills)));
+            foreach ($skills as $skill) {
+                $output->writeln(sprintf('  📦 <fg=cyan>%s</>', $skill['name']));
+                $output->writeln(sprintf('     └─> %s\n', $skill['target']));
+            }
+        }
+
+        // List agent directory skills
+        $agents = $this->service->detectAgentDirectories($this->projectRoot);
+        foreach ($agents as $dir => $info) {
+            $agentSkillsDir = $info['path'] . '/skills';
+            if (is_dir($agentSkillsDir)) {
+                $entries = glob($agentSkillsDir . '/*');
+                $agentSkills = [];
+                foreach ($entries as $entry) {
+                    if (is_link($entry)) {
+                        $agentSkills[] = [
+                            'name' => basename($entry),
+                            'target' => readlink($entry),
+                        ];
+                    }
+                }
+
+                if (!empty($agentSkills)) {
+                    $output->writeln(sprintf('<info>Found %d skill(s) in %s:</info>\n', count($agentSkills), $dir));
+                    foreach ($agentSkills as $skill) {
+                        $output->writeln(sprintf('  📦 <fg=cyan>%s</>', $skill['name']));
+                        $output->writeln(sprintf('     └─> %s\n', $skill['target']));
+                    }
+                }
+            }
+        }
+
+        return Command::SUCCESS;
+    }
+});
+
+// Clean Command
+$application->add(new class('clean', $skillsComposerService, $projectRoot) extends Command {
+    private $service;
+    private $projectRoot;
+
+    public function __construct(string $name, $service, $projectRoot) {
+        $this->service = $service;
+        $this->projectRoot = $projectRoot;
+        parent::__construct($name);
+    }
+
+    protected static $defaultName = 'clean';
+    protected static $defaultDescription = 'Remove all composer skill symlinks';
+
+    protected function configure(): void
+    {
+        $this->setDescription(static::$defaultDescription);
+        $this->addOption('dry-run', 'd', InputOption::VALUE_NONE, 'Show what would be done without making changes');
+        $this->addOption('agents', 'a', InputOption::VALUE_NONE, 'Also clean agent directories');
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        $dryRun = (bool) $input->getOption('dry-run');
+        $cleanAgents = (bool) $input->getOption('agents');
+
+        $output->writeln(sprintf('<info>Working in: %s</info>\n', $this->projectRoot));
+
+        // Clean main directory
+        $output->writeln('<comment>Cleaning main skills directory...</comment>');
+        $result = $this->service->cleanSymlinks($dryRun, $this->projectRoot);
+        $output->writeln(sprintf('<info>✓ Removed from main: %d symlink(s)</info>', $result['removed']));
+
+        // Clean agent directories
+        if ($cleanAgents) {
+            $agents = $this->service->detectAgentDirectories($this->projectRoot);
+            foreach ($agents as $dir => $info) {
+                $agentSkillsDir = $info['path'] . '/skills';
+                if (is_dir($agentSkillsDir)) {
+                    $entries = glob($agentSkillsDir . '/*');
+                    $removed = 0;
+                    foreach ($entries as $entry) {
+                        $filename = basename($entry);
+                        if (is_link($entry) && str_starts_with($filename, 'composer-')) {
+                            if (!$dryRun) {
+                                unlink($entry);
+                            }
+                            $removed++;
+                        }
+                    }
+                    $output->writeln(sprintf('<info>✓ Removed from %s: %d symlink(s)</info>', $dir, $removed));
+                }
+            }
+        }
+
+        return Command::SUCCESS;
+    }
+});
+
+// Agents Command (new)
+$application->add(new class('agents', $skillsComposerService, $projectRoot) extends Command {
+    private $service;
+    private $projectRoot;
+
+    public function __construct(string $name, $service, $projectRoot) {
+        $this->service = $service;
+        $this->projectRoot = $projectRoot;
+        parent::__construct($name);
+    }
+
+    protected static $defaultName = 'agents';
+    protected static $defaultDescription = 'List available agent directories and their status';
+
+    protected function configure(): void
+    {
+        $this->setDescription(static::$defaultDescription);
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        $output->writeln(sprintf('<info>Working in: %s</info>\n', $this->projectRoot));
+        $output->writeln('<info>Available agent directories:</info>\n');
+
+        $agentOptions = $this->service->getAgentOptions();
+        $detected = $this->service->detectAgentDirectories($this->projectRoot);
+
+        foreach ($agentOptions as $dir => $info) {
+            $exists = isset($detected[$dir]);
+            $status = $exists ? '<fg=green>✓ EXISTS</>' : '<fg=red>✗ NOT FOUND</>';
+            $output->writeln(sprintf('  %s', $status));
+            $output->writeln(sprintf('    Directory: <fg=cyan>%s</>', $dir));
+            $output->writeln(sprintf('    Name: %s', $info['name']));
+            $output->writeln(sprintf('    Description: %s', $info['description']));
+            if ($exists) {
+                $skillsDir = $detected[$dir]['path'] . '/skills';
+                $count = is_dir($skillsDir) ? count(glob($skillsDir . '/*')) : 0;
+                $output->writeln(sprintf('    Skills installed: %d', $count));
+            }
+            $output->writeln('');
+        }
+
+        $output->writeln('<comment>Tip: Run <fg=cyan>skills-composer install --agents</> to install to agent directories</comment>');
+
+        return Command::SUCCESS;
+    }
+});
+
+try {
+    $application->run();
+} catch (\Exception $e) {
+    (new ConsoleOutput())->writeln(sprintf('<error>Error: %s</error>', $e->getMessage()));
+    exit(1);
+}

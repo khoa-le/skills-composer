@@ -1,0 +1,59 @@
+{
+    "name": "khoa-le/skills-composer",
+    "description": "Manage agent skills from Composer packages for Laravel",
+    "keywords": [
+        "laravel",
+        "package",
+        "skills",
+        "composer",
+        "agent"
+    ],
+    "homepage": "https://github.com/khoa-le/skills-composer",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Khoa Le",
+            "email": "khoa@example.com",
+            "role": "Developer"
+        }
+    ],
+    "require": {
+        "php": "^8.2",
+        "illuminate/contracts": "^10.0 || ^11.0",
+        "symfony/finder": "^6.0 || ^7.0",
+        "symfony/filesystem": "^6.0 || ^7.0"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^8.0 || ^9.0",
+        "phpunit/phpunit": "^10.0 || ^11.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "KhoaLe\\SkillsComposer\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "KhoaLe\\SkillsComposer\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "vendor/bin/phpunit",
+        "test-coverage": "vendor/bin/phpunit --coverage-html coverage"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "KhoaLe\\SkillsComposer\\SkillsComposerServiceProvider"
+            ],
+            "aliases": {
+                "SkillsComposer": "KhoaLe\\SkillsComposer\\Facades\\SkillsComposer"
+            }
+        }
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}

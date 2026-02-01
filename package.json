@@ -1,0 +1,35 @@
+{
+  "name": "skills-composer",
+  "version": "1.0.0",
+  "description": "A CLI tool to manage agent skills from Composer packages - inspired by antfu/skills-npm",
+  "main": "bin/skills-composer.js",
+  "bin": {
+    "skills-composer": "bin/skills-composer.js"
+  },
+  "scripts": {
+    "test": "node bin/skills-composer.js --help"
+  },
+  "keywords": [
+    "skills",
+    "composer",
+    "laravel",
+    "agent",
+    "ai",
+    "clawdbot",
+    "tools"
+  ],
+  "author": "Khoa Le",
+  "license": "MIT",
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/khoa/skills-composer"
+  }
+}
